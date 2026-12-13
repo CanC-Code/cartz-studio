@@ -1,0 +1,116 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#0B100D"
+    android:padding="18dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="CARTZ1 STUDIO"
+            android:textColor="#7EE787"
+            android:textSize="22sp"
+            android:textStyle="bold"
+            android:typeface="monospace" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:layout_marginBottom="18dp"
+            android:text="16-System Cartridge Archiver · Native C++ JNI · CRC32 + FNV-1a"
+            android:textColor="#8B949E"
+            android:textSize="12sp"
+            android:typeface="monospace" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="#131C17"
+            android:orientation="vertical"
+            android:padding="16dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="1. ENCODE ROM → .CARTZ"
+                android:textColor="#7EE787"
+                android:textSize="15sp"
+                android:textStyle="bold"
+                android:typeface="monospace" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:layout_marginBottom="12dp"
+                android:text="Select any .gb, .gbc, .gba, .nes, .sfc, .smc, .n64, .z64, .v64, .md, .sms, .gg, .nds, .pce, .ngp, .ws, or .lnx ROM."
+                android:textColor="#8B949E"
+                android:textSize="12sp" />
+
+            <Button
+                android:id="@+id/btnEncode"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:backgroundTint="#238636"
+                android:text="SELECT ROM &amp; PACK TO .CARTZ"
+                android:textColor="#FFFFFF"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:background="#131C17"
+            android:orientation="vertical"
+            android:padding="16dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="2. DECODE &amp; VERIFY .CARTZ → ROM"
+                android:textColor="#7EE787"
+                android:textSize="15sp"
+                android:textStyle="bold"
+                android:typeface="monospace" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:layout_marginBottom="12dp"
+                android:text="Unpacks CARTZ1 container, restores chip padding &amp; N64 endianness, and verifies dual checksums."
+                android:textColor="#8B949E"
+                android:textSize="12sp" />
+
+            <Button
+                android:id="@+id/btnDecode"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:backgroundTint="#1F6FEB"
+                android:text="SELECT .CARTZ &amp; RESTORE ROM"
+                android:textColor="#FFFFFF"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/txtOutput"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:background="#070B09"
+            android:minHeight="140dp"
+            android:padding="14dp"
+            android:text="Ready. Native C++ zlib engine loaded."
+            android:textColor="#E6EDF3"
+            android:textSize="13sp"
+            android:typeface="monospace" />
+    </LinearLayout>
+</ScrollView>

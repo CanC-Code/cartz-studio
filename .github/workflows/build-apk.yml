@@ -1,0 +1,30 @@
+name: Build CartZ Studio APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          java-version: "17"
+          distribution: "temurin"
+      - name: Accept Android SDK licenses
+        run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null 2>&1 || true
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.2.1"
+      - name: Assemble Debug & Release APKs
+        run: |
+          cd Android
+          gradle assembleDebug assembleRelease --stacktrace
+      - name: Upload CartZ Studio APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: cartz-studio-apk
+          path: Android/app/build/outputs/apk/**/*.apk
