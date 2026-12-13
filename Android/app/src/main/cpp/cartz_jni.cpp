@@ -7,7 +7,7 @@
 #include <algorithm>
 #include <cstdio>
 
-static constexpr uint8_t MAGIC[6] = {\x27C\x27,\x27A\x27,\x27R\x27,\x27T\x27,\x27Z\x27,\x271\x27};
+static constexpr uint8_t MAGIC[6] = {'C','A','R','T','Z','1'};
 static constexpr size_t HEADER_SIZE = 32;
 static constexpr uint8_t CODEC_RAW = 0;
 static constexpr uint8_t CODEC_DEFLATE = 1;
@@ -70,9 +70,9 @@ static std::string clean_ascii(const uint8_t* p, size_t n) {
     std::string s;
     for (size_t i = 0; i < n; ++i) {
         if (p[i] == 0) break;
-        if (p[i] >= 32 && p[i] < 127 && p[i] != \x27"\x27 && p[i] != \x27\\\x27) s.push_back((char)p[i]);
+        if (p[i] >= 32 && p[i] < 127 && p[i] != '"' && p[i] != '\\') s.push_back((char)p[i]);
     }
-    while (!s.empty() && s.back() == \x27 \x27) s.pop_back();
+    while (!s.empty() && s.back() == ' ') s.pop_back();
     return s;
 }
 
@@ -162,7 +162,7 @@ Java_com_cartz_studio_NativeCodec_packRom(JNIEnv* env, jclass, jbyteArray jdata,
     env->ReleaseStringUTFChars(jfilename, fn_c);
 
     std::string ext = "bin", stem = fname;
-    auto dot = fname.find_last_of(\x27.\x27);
+    auto dot = fname.find_last_of('.');
     if (dot != std::string::npos) {
         stem = fname.substr(0, dot);
         ext = fname.substr(dot + 1);
@@ -272,7 +272,7 @@ Java_com_cartz_studio_NativeCodec_unpackCartz(JNIEnv* env, jclass, jbyteArray jb
     std::string out_name = "restored.bin";
     auto npos = meta_str.find("\"name\":\"");
     if (npos != std::string::npos) {
-        auto endq = meta_str.find(\x27"\x27, npos + 8);
+        auto endq = meta_str.find('"', npos + 8);
         if (endq != std::string::npos) out_name = meta_str.substr(npos + 8, endq - (npos + 8));
     }
 
