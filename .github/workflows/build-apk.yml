@@ -1,4 +1,4 @@
-name: Build CartZ Studio APK
+name: Build CartZ Studio APK & Aligned Core SDK
 
 on:
   push:
@@ -23,8 +23,18 @@ jobs:
         run: |
           cd Android
           gradle assembleDebug assembleRelease --stacktrace
+      - name: Package Aligned Core SDK (libcartz_core.so + cartz_core.h)
+        run: |
+          mkdir -p aligned-core-sdk/include aligned-core-sdk/lib/arm64-v8a
+          cp Android/app/src/main/cpp/cartz_core.h aligned-core-sdk/include/
+          find Android/app/build/intermediates/stripped_native_libs -name "libcartz_core.so" -exec cp {} aligned-core-sdk/lib/arm64-v8a/ \;
       - name: Upload CartZ Studio APKs
         uses: actions/upload-artifact@v4
         with:
           name: cartz-studio-apk
           path: Android/app/build/outputs/apk/**/*.apk
+      - name: Upload Aligned Core SDK
+        uses: actions/upload-artifact@v4
+        with:
+          name: cartz-aligned-core-sdk
+          path: aligned-core-sdk/

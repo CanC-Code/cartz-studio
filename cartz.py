@@ -5,35 +5,37 @@ import struct
 import zlib
 from pathlib import Path
 
-MAGIC = b"CARTZ1"
-HEADER_FMT = "<6sBBIIIIH6s"
+MAGIC_V1 = b"CARTZ1"
+MAGIC_V2 = b"CARTZ2"
+HEADER_FMT_V1 = "<6sBBIIIIH6s"
+HEADER_FMT_V2 = "<6sBBIIIIHI2s"
 HEADER_SIZE = 32
+PAGE_SIZE = 65536
 
-CODEC_RAW = 0
-CODEC_DEFLATE = 1
+MODE_RAW = 0
+MODE_CONST = 1
+MODE_LZ_RANS = 2
+MODE_WORD32_RANS = 3
+MODE_DPCM16_RANS = 4
 
 FLAG_TRIM_FF = 0x08
 FLAG_TRIM_00 = 0x10
 FLAG_N64_V64 = 0x20
 FLAG_N64_N64 = 0x40
 
+RANS_BITS = 12
+RANS_SCALE = 1 << RANS_BITS
+RANS_L = 1 << 23
+
 SYSTEM_MAP = {
-    "bin": 0,
-    "gb": 1,
-    "gbc": 2,
-    "gba": 3,
+    "bin": 0, "gb": 1, "gbc": 2, "gba": 3,
     "nes": 4, "fds": 4, "unf": 4,
     "snes": 5, "sfc": 5, "smc": 5,
     "n64": 6, "z64": 6, "v64": 6,
     "md": 7, "gen": 7, "smd": 7, "32x": 7,
-    "sms": 8,
-    "gg": 9,
-    "nds": 10,
-    "pce": 11,
-    "ngp": 12, "ngc": 12,
-    "ws": 13, "wsc": 13,
-    "lnx": 14,
-    "a26": 15, "a78": 15,
+    "sms": 8, "gg": 9, "nds": 10, "pce": 11,
+    "ngp": 12, "ngc": 12, "ws": 13, "wsc": 13,
+    "lnx": 14, "a26": 15, "a78": 15,
 }
 
 SYSTEM_NAMES = {
@@ -49,6 +51,10 @@ def fnv1a_32(data: bytes) -> int:
         h ^= b
         h = (h * 16777619) & 0xFFFFFFFF
     return h
+
+def page_hash8(data: bytes) -> int:
+    h = fnv1a_32(data)
+    return ((h ^ (h >> 8) ^ (h >> 16) ^ (h >> 24)) & 0xFF)
 
 def swap_v64(data: bytes) -> bytes:
     out = bytearray(data)
@@ -151,7 +157,282 @@ def trim_trailing_padding(data: bytes) -> tuple[bytes, int]:
         return data[:idx], flag
     return data, 0
 
-def pack_bytes(raw: bytes, filename: str = "rom.bin", level: int = 9) -> tuple[bytes, dict]:
+def filter_word32_forward(src: bytes) -> bytes:
+    n = len(src)
+    words = n // 4
+    out = bytearray(n)
+    for i in range(words):
+        w = struct.unpack_from(">I", src, i * 4)[0]
+        op = w >> 26
+        if op in (2, 3):
+            target = w & 0x03FFFFFF
+            rel = (target - i) & 0x03FFFFFF
+            w = (op << 26) | rel
+        out[i] = (w >> 24) & 0xFF
+        out[words + i] = (w >> 16) & 0xFF
+        out[words * 2 + i] = (w >> 8) & 0xFF
+        out[words * 3 + i] = w & 0xFF
+    out[words * 4:] = src[words * 4:]
+    return bytes(out)
+
+def filter_word32_inverse(src: bytes) -> bytes:
+    n = len(src)
+    words = n // 4
+    out = bytearray(n)
+    for i in range(words):
+        w = (src[i] << 24) | (src[words + i] << 16) | (src[words * 2 + i] << 8) | src[words * 3 + i]
+        op = w >> 26
+        if op in (2, 3):
+            rel = w & 0x03FFFFFF
+            target = (rel + i) & 0x03FFFFFF
+            w = (op << 26) | target
+        struct.pack_into(">I", out, i * 4, w)
+    out[words * 4:] = src[words * 4:]
+    return bytes(out)
+
+def filter_dpcm16_forward(src: bytes) -> bytes:
+    n = len(src)
+    samples = n // 2
+    out = bytearray(n)
+    prev = 0
+    for i in range(samples):
+        cur = (src[i * 2] << 8) | src[i * 2 + 1]
+        diff = (cur - prev) & 0xFFFF
+        out[i * 2] = diff >> 8
+        out[i * 2 + 1] = diff & 0xFF
+        prev = cur
+    if n & 1:
+        out[-1] = src[-1]
+    return bytes(out)
+
+def filter_dpcm16_inverse(src: bytes) -> bytes:
+    n = len(src)
+    samples = n // 2
+    out = bytearray(n)
+    prev = 0
+    for i in range(samples):
+        diff = (src[i * 2] << 8) | src[i * 2 + 1]
+        cur = (prev + diff) & 0xFFFF
+        out[i * 2] = cur >> 8
+        out[i * 2 + 1] = cur & 0xFF
+        prev = cur
+    if n & 1:
+        out[-1] = src[-1]
+    return bytes(out)
+
+def lz77_encode(src: bytes) -> bytes:
+    n = len(src)
+    out = bytearray()
+    head = [-1] * 65536
+    prev = [-1] * n
+    pos = 0
+    lit_start = 0
+
+    def flush_literals(end_pos: int):
+        nonlocal lit_start
+        while lit_start < end_pos:
+            chunk = min(128, end_pos - lit_start)
+            out.append(chunk - 1)
+            out.extend(src[lit_start:lit_start + chunk])
+            lit_start += chunk
+
+    while pos < n:
+        best_len = 0
+        best_off = 0
+        if pos + 3 <= n:
+            h = ((src[pos] * 2654435761) ^ (src[pos + 1] << 8) ^ src[pos + 2]) & 0xFFFF
+            cur = head[h]
+            prev[pos] = cur
+            head[h] = pos
+            chain = 0
+            max_len = min(130, n - pos)
+            while cur >= 0 and (pos - cur) <= 65535 and chain < 32:
+                if src[cur + best_len] == src[pos + best_len]:
+                    l = 0
+                    while l < max_len and src[cur + l] == src[pos + l]:
+                        l += 1
+                    if l >= 3 and l > best_len:
+                        best_len = l
+                        best_off = pos - cur
+                        if best_len == max_len:
+                            break
+                cur = prev[cur]
+                chain += 1
+
+        if best_len >= 3:
+            flush_literals(pos)
+            out.append(0x80 | (best_len - 3))
+            out.append(best_off & 0xFF)
+            out.append((best_off >> 8) & 0xFF)
+            for k in range(1, best_len):
+                if pos + k + 3 <= n:
+                    h = ((src[pos + k] * 2654435761) ^ (src[pos + k + 1] << 8) ^ src[pos + k + 2]) & 0xFFFF
+                    prev[pos + k] = head[h]
+                    head[h] = pos + k
+            pos += best_len
+            lit_start = pos
+        else:
+            pos += 1
+    flush_literals(n)
+    return bytes(out)
+
+def lz77_decode(src: bytes, dst_len: int) -> bytes:
+    sp = 0
+    src_len = len(src)
+    dst = bytearray()
+    while sp < src_len:
+        ctrl = src[sp]
+        sp += 1
+        if (ctrl & 0x80) == 0:
+            run = (ctrl & 0x7F) + 1
+            if sp + run > src_len or len(dst) + run > dst_len:
+                raise ValueError("Corrupt LZ77 literal run")
+            dst.extend(src[sp:sp + run])
+            sp += run
+        else:
+            mlen = (ctrl & 0x7F) + 3
+            if sp + 2 > src_len or len(dst) + mlen > dst_len:
+                raise ValueError("Corrupt LZ77 match")
+            off = src[sp] | (src[sp + 1] << 8)
+            sp += 2
+            if off == 0 or off > len(dst):
+                raise ValueError("Invalid LZ77 offset")
+            for _ in range(mlen):
+                dst.append(dst[-off])
+    if len(dst) != dst_len:
+        raise ValueError("LZ77 output length mismatch")
+    return bytes(dst)
+
+def rans_compress(src: bytes) -> bytes | None:
+    n = len(src)
+    if n == 0:
+        return None
+    raw_freq = [0] * 256
+    for b in src:
+        raw_freq[b] += 1
+
+    freq = [0] * 256
+    sum_f = 0
+    max_sym = 0
+    for i in range(256):
+        if raw_freq[i] > 0:
+            f = max(1, (raw_freq[i] * RANS_SCALE) // n)
+            freq[i] = f
+            sum_f += f
+            if f > freq[max_sym]:
+                max_sym = i
+    while sum_f > RANS_SCALE:
+        if freq[max_sym] > 1:
+            freq[max_sym] -= 1
+            sum_f -= 1
+        else:
+            for i in range(256):
+                if freq[i] > 1 and sum_f > RANS_SCALE:
+                    freq[i] -= 1
+                    sum_f -= 1
+    while sum_f < RANS_SCALE:
+        freq[max_sym] += 1
+        sum_f += 1
+
+    nz = sum(1 for f in freq if f > 0)
+    if nz == 0 or nz == 256:
+        return None
+
+    cum = [0] * 256
+    c = 0
+    for i in range(256):
+        cum[i] = c
+        c += freq[i]
+
+    bit_bytes = bytearray()
+    x = RANS_L
+    for s in reversed(src):
+        f = freq[s]
+        x_max = ((RANS_L >> RANS_BITS) << 8) * f
+        while x >= x_max:
+            bit_bytes.append(x & 0xFF)
+            x >>= 8
+        x = ((x // f) << RANS_BITS) + (x % f) + cum[s]
+
+    out = bytearray([nz])
+    for i in range(256):
+        if freq[i] > 0:
+            out.append(i)
+            out.extend(struct.pack("<H", freq[i]))
+    out.extend(struct.pack("<II", n, x))
+    out.extend(reversed(bit_bytes))
+    return bytes(out) if len(out) < n else None
+
+def rans_decompress(src: bytes) -> bytes:
+    if len(src) < 10:
+        raise ValueError("Truncated rANS stream")
+    nz = src[0]
+    pos = 1 + nz * 3
+    if nz == 0 or pos + 8 > len(src):
+        raise ValueError("Invalid rANS table")
+    freq = [0] * 256
+    cum = [0] * 256
+    lut = bytearray(RANS_SCALE)
+    c = 0
+    for k in range(nz):
+        sym = src[1 + k * 3]
+        f = struct.unpack_from("<H", src, 1 + k * 3 + 1)[0]
+        if f == 0 or c + f > RANS_SCALE:
+            raise ValueError("Invalid rANS symbol frequency")
+        freq[sym] = f
+        cum[sym] = c
+        lut[c:c + f] = bytes([sym]) * f
+        c += f
+    if c != RANS_SCALE:
+        raise ValueError("rANS frequencies do not sum to 4096")
+
+    out_n, x = struct.unpack_from("<II", src, pos)
+    pos += 8
+    dst = bytearray(out_n)
+    src_len = len(src)
+    for i in range(out_n):
+        slot = x & (RANS_SCALE - 1)
+        s = lut[slot]
+        dst[i] = s
+        x = freq[s] * (x >> RANS_BITS) + slot - cum[s]
+        while x < RANS_L and pos < src_len:
+            x = (x << 8) | src[pos]
+            pos += 1
+    return bytes(dst)
+
+def compress_lz_rans(src: bytes) -> bytes:
+    tokens = lz77_encode(src)
+    ent = rans_compress(tokens)
+    if ent is not None:
+        return b"\x01" + ent
+    return b"\x00" + tokens
+
+def decompress_lz_rans(src: bytes, dst_len: int) -> bytes:
+    if not src:
+        raise ValueError("Empty LZ+rANS payload")
+    if src[0] == 1:
+        tokens = rans_decompress(src[1:])
+        return lz77_decode(tokens, dst_len)
+    return lz77_decode(src[1:], dst_len)
+
+def decode_page(comp: bytes, mode: int, page_len: int) -> bytes:
+    if mode == MODE_RAW:
+        if len(comp) != page_len:
+            raise ValueError("Raw page length mismatch")
+        return comp
+    if mode == MODE_CONST:
+        if len(comp) != 1:
+            raise ValueError("Const page length mismatch")
+        return bytes([comp[0]]) * page_len
+    if mode == MODE_LZ_RANS:
+        return decompress_lz_rans(comp, page_len)
+    if mode == MODE_WORD32_RANS:
+        return filter_word32_inverse(decompress_lz_rans(comp, page_len))
+    if mode == MODE_DPCM16_RANS:
+        return filter_dpcm16_inverse(decompress_lz_rans(comp, page_len))
+    raise ValueError(f"Unsupported page mode: {mode}")
+
+def pack_bytes(raw: bytes, filename: str = "rom.bin") -> tuple[bytes, dict]:
     p = Path(filename)
     sys_id, title, out_ext = detect_system_and_title(raw, p.suffix)
     orig_size = len(raw)
@@ -167,18 +448,48 @@ def pack_bytes(raw: bytes, filename: str = "rom.bin", level: int = 9) -> tuple[b
     trimmed, trim_flag = trim_trailing_padding(working)
     flags |= trim_flag
     trimmed_size = len(trimmed)
+    page_count = 0 if trimmed_size == 0 else ((trimmed_size + PAGE_SIZE - 1) // PAGE_SIZE)
 
-    cobj = zlib.compressobj(level=level, method=zlib.DEFLATED, wbits=-15)
-    compressed = cobj.compress(trimmed) + cobj.flush()
+    table = bytearray()
+    payload = bytearray()
+    mode_counts = {MODE_RAW: 0, MODE_CONST: 0, MODE_LZ_RANS: 0, MODE_WORD32_RANS: 0, MODE_DPCM16_RANS: 0}
 
-    if len(compressed) < trimmed_size:
-        payload = compressed
-        codec = CODEC_DEFLATE
-    else:
-        payload = trimmed
-        codec = CODEC_RAW
+    for idx in range(page_count):
+        off = idx * PAGE_SIZE
+        page = trimmed[off:off + PAGE_SIZE]
+        plen = len(page)
+        p_off = len(payload)
+        phash = page_hash8(page)
 
-    flags |= (codec & 0x07)
+        if plen > 1 and page.count(page[0]) == plen:
+            mode = MODE_CONST
+            stored = bytes([page[0]])
+        else:
+            hist = [0] * 256
+            for b in page:
+                hist[b] += 1
+            max_bin = max(hist)
+            mode = MODE_RAW
+            stored = page
+
+            if plen >= 64 and max_bin > (plen // 128):
+                cand_lz = compress_lz_rans(page)
+                if len(cand_lz) < len(stored):
+                    mode, stored = MODE_LZ_RANS, cand_lz
+                if plen >= 256 and sys_id in (6, 3, 10):
+                    cand_w32 = compress_lz_rans(filter_word32_forward(page))
+                    if len(cand_w32) < len(stored):
+                        mode, stored = MODE_WORD32_RANS, cand_w32
+                if plen >= 256:
+                    cand_dpcm = compress_lz_rans(filter_dpcm16_forward(page))
+                    if len(cand_dpcm) < len(stored):
+                        mode, stored = MODE_DPCM16_RANS, cand_dpcm
+
+        mode_counts[mode] += 1
+        stored_sz_field = 0 if len(stored) == PAGE_SIZE else len(stored)
+        table.extend(struct.pack("<IHBB", p_off, stored_sz_field, mode, phash))
+        payload.extend(stored)
+
     meta = json.dumps({
         "name": p.name if p.suffix else f"{p.stem}.{out_ext}",
         "title": title,
@@ -186,8 +497,8 @@ def pack_bytes(raw: bytes, filename: str = "rom.bin", level: int = 9) -> tuple[b
     }, separators=(",", ":")).encode("utf-8")
 
     header = struct.pack(
-        HEADER_FMT,
-        MAGIC,
+        HEADER_FMT_V2,
+        MAGIC_V2,
         sys_id,
         flags,
         orig_size,
@@ -195,57 +506,92 @@ def pack_bytes(raw: bytes, filename: str = "rom.bin", level: int = 9) -> tuple[b
         crc,
         fnv,
         len(meta),
-        b"\x00" * 6,
+        page_count,
+        b"\x00\x00",
     )
-    out_bytes = header + meta + payload
+    out_bytes = header + meta + bytes(table) + bytes(payload)
     return out_bytes, {
+        "format": "CARTZ2",
         "system": SYSTEM_NAMES.get(sys_id, "BIN"),
         "title": title,
         "orig_size": orig_size,
         "packed_size": len(out_bytes),
+        "pages": page_count,
         "ratio": round(len(out_bytes) / max(1, orig_size), 4),
         "crc32": f"{crc:08x}",
         "fnv1a": f"{fnv:08x}",
     }
 
 def unpack_bytes(blob: bytes) -> tuple[bytes, dict]:
-    if len(blob) < HEADER_SIZE or blob[:6] != MAGIC:
-        raise ValueError("Not a valid CARTZ1 file.")
-    magic, sys_id, flags, orig_size, trimmed_size, exp_crc, exp_fnv, meta_len, _ = struct.unpack(
-        HEADER_FMT, blob[:HEADER_SIZE]
+    if len(blob) < HEADER_SIZE:
+        raise ValueError("Not a valid CARTZ file.")
+    magic = blob[:6]
+    if magic == MAGIC_V1:
+        _, sys_id, flags, orig_size, trimmed_size, exp_crc, exp_fnv, meta_len, _ = struct.unpack(
+            HEADER_FMT_V1, blob[:HEADER_SIZE]
+        )
+        meta_end = HEADER_SIZE + meta_len
+        meta = json.loads(blob[HEADER_SIZE:meta_end].decode("utf-8")) if meta_len else {}
+        payload = blob[meta_end:]
+        codec = flags & 0x07
+        trimmed = payload if codec == 0 else zlib.decompress(payload, wbits=-15)
+        restored = bytearray(trimmed)
+        if orig_size > trimmed_size:
+            restored.extend(bytes([0xFF if (flags & FLAG_TRIM_FF) else 0x00]) * (orig_size - trimmed_size))
+        restored_bytes = restore_n64_endian(bytes(restored), flags) if sys_id == 6 else bytes(restored)
+        got_crc = zlib.crc32(restored_bytes) & 0xFFFFFFFF
+        got_fnv = fnv1a_32(restored_bytes)
+        if got_crc != exp_crc or got_fnv != exp_fnv:
+            raise ValueError("CARTZ1 checksum mismatch!")
+        return restored_bytes, {
+            "format": "CARTZ1",
+            "system": SYSTEM_NAMES.get(sys_id, "BIN"),
+            "name": meta.get("name", "restored.bin"),
+            "title": meta.get("title", ""),
+            "orig_size": orig_size,
+            "crc32": f"{got_crc:08x}",
+            "fnv1a": f"{got_fnv:08x}",
+            "verified": True,
+        }
+
+    if magic != MAGIC_V2:
+        raise ValueError("Not a valid CARTZ2 file.")
+
+    _, sys_id, flags, orig_size, trimmed_size, exp_crc, exp_fnv, meta_len, page_count, _ = struct.unpack(
+        HEADER_FMT_V2, blob[:HEADER_SIZE]
     )
     meta_end = HEADER_SIZE + meta_len
-    if meta_end > len(blob):
-        raise ValueError("Truncated metadata block.")
+    table_end = meta_end + page_count * 8
+    if table_end > len(blob) or trimmed_size > orig_size:
+        raise ValueError("Truncated CARTZ2 index table.")
+
     meta = json.loads(blob[HEADER_SIZE:meta_end].decode("utf-8")) if meta_len else {}
-    payload = blob[meta_end:]
-
-    codec = flags & 0x07
-    if codec == CODEC_RAW:
-        trimmed = payload
-    elif codec == CODEC_DEFLATE:
-        trimmed = zlib.decompress(payload, wbits=-15)
-    else:
-        raise ValueError(f"Unsupported codec ID: {codec}")
-
-    if len(trimmed) != trimmed_size:
-        raise ValueError(f"Trimmed size mismatch: got {len(trimmed)}, expected {trimmed_size}")
-
-    restored = bytearray(trimmed)
+    payload = blob[table_end:]
+    restored = bytearray(orig_size)
     if orig_size > trimmed_size:
-        pad_byte = 0xFF if (flags & FLAG_TRIM_FF) else 0x00
-        restored.extend(bytes([pad_byte]) * (orig_size - trimmed_size))
+        pad = 0xFF if (flags & FLAG_TRIM_FF) else 0x00
+        restored[trimmed_size:] = bytes([pad]) * (orig_size - trimmed_size)
 
-    restored_bytes = bytes(restored)
-    if sys_id == 6:
-        restored_bytes = restore_n64_endian(restored_bytes, flags)
+    for idx in range(page_count):
+        p_off, stored_sz_field, mode, phash = struct.unpack_from("<IHBB", blob, meta_end + idx * 8)
+        rom_off = idx * PAGE_SIZE
+        page_len = min(PAGE_SIZE, trimmed_size - rom_off)
+        comp_len = PAGE_SIZE if stored_sz_field == 0 else stored_sz_field
+        if p_off + comp_len > len(payload):
+            raise ValueError("Corrupted CARTZ2 page offset.")
+        page = decode_page(payload[p_off:p_off + comp_len], mode, page_len)
+        if page_hash8(page) != phash:
+            raise ValueError(f"Page {idx} hash mismatch!")
+        restored[rom_off:rom_off + page_len] = page
 
+    restored_bytes = restore_n64_endian(bytes(restored), flags) if sys_id == 6 else bytes(restored)
     got_crc = zlib.crc32(restored_bytes) & 0xFFFFFFFF
     got_fnv = fnv1a_32(restored_bytes)
     if got_crc != exp_crc or got_fnv != exp_fnv:
         raise ValueError(f"Checksum mismatch! CRC {got_crc:08x}/{exp_crc:08x}, FNV {got_fnv:08x}/{exp_fnv:08x}")
 
     return restored_bytes, {
+        "format": "CARTZ2",
         "system": SYSTEM_NAMES.get(sys_id, "BIN"),
         "name": meta.get("name", "restored.bin"),
         "title": meta.get("title", ""),
@@ -256,18 +602,15 @@ def unpack_bytes(blob: bytes) -> tuple[bytes, dict]:
     }
 
 def main():
-    p = argparse.ArgumentParser(description="CARTZ1 ROM Compressor & Verifier")
+    p = argparse.ArgumentParser(description="CARTZ2 ROM Compressor & Verifier")
     sub = p.add_subparsers(dest="cmd", required=True)
-
-    p_pack = sub.add_parser("pack", help="Pack a ROM into .cartz")
+    p_pack = sub.add_parser("pack")
     p_pack.add_argument("input", type=Path)
     p_pack.add_argument("-o", "--output", type=Path)
-
-    p_unpack = sub.add_parser("unpack", help="Unpack and verify a .cartz file")
+    p_unpack = sub.add_parser("unpack")
     p_unpack.add_argument("input", type=Path)
     p_unpack.add_argument("-o", "--output", type=Path)
-
-    p_info = sub.add_parser("info", help="Verify and inspect a .cartz file without writing")
+    p_info = sub.add_parser("info")
     p_info.add_argument("input", type=Path)
 
     args = p.parse_args()
