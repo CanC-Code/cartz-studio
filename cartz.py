@@ -26,9 +26,20 @@ def compress_logic_grammar(src: bytes) -> bytes | None:
     words = n // 4
     if words < 256:
         return None
-    seq = [(src[i * 4] << 8) | src[i * 4 + 1] for i in range(words)]
-    ctx_hi = bytes(src[i * 4 + 2] for i in range(words))
-    ctx_lo = bytes(src[i * 4 + 3] for i in range(words))
+    from collections import defaultdict
+    orig_skel = [(src[i * 4] << 8) | src[i * 4 + 1] for i in range(words)]
+    seq = list(orig_skel)
+    buckets = defaultdict(list)
+    for i, sk in enumerate(orig_skel):
+        buckets[sk].append((src[i * 4 + 2], src[i * 4 + 3]))
+    grp_hi = bytearray()
+    grp_lo = bytearray()
+    for sk in sorted(buckets):
+        for hi, lo in buckets[sk]:
+            grp_hi.append(hi)
+            grp_lo.append(lo)
+    ctx_hi = bytes(grp_hi)
+    ctx_lo = bytes(grp_lo)
 
     rules = []
     for _ in range(256):
@@ -113,27 +124,39 @@ def decompress_logic_grammar(src: bytes, dst_len: int) -> bytes:
     ctx_lo = decompress_lz_rans(src[pos : pos + l_clo], words)
     pos += l_clo
 
-    dst = bytearray(dst_len)
-    w_idx = 0
+    from collections import Counter
+    skel_out = []
     for t in range(tok_cnt):
         root = sym_lo[t] | (sym_hi[t] << 8) | (0x10000 if (sym_flg[t >> 3] & (1 << (t & 7))) else 0)
         stack = [root]
         while stack:
             s = stack.pop()
             if s < 0x10000:
-                if w_idx >= words:
+                if len(skel_out) >= words:
                     raise ValueError("Logic grammar word overflow")
-                dst[w_idx * 4 + 0] = (s >> 8) & 0xFF
-                dst[w_idx * 4 + 1] = s & 0xFF
-                dst[w_idx * 4 + 2] = ctx_hi[w_idx]
-                dst[w_idx * 4 + 3] = ctx_lo[w_idx]
-                w_idx += 1
+                skel_out.append(s)
             else:
                 a, b = rules[s - 0x10000]
                 stack.append(b)
                 stack.append(a)
-    if w_idx != words:
+    if len(skel_out) != words:
         raise ValueError("Logic grammar word underflow")
+
+    counts = Counter(skel_out)
+    offsets = {}
+    run = 0
+    for sk in sorted(counts):
+        offsets[sk] = run
+        run += counts[sk]
+
+    dst = bytearray(dst_len)
+    for i, sk in enumerate(skel_out):
+        pos_idx = offsets[sk]
+        offsets[sk] = pos_idx + 1
+        dst[i * 4 + 0] = (sk >> 8) & 0xFF
+        dst[i * 4 + 1] = sk & 0xFF
+        dst[i * 4 + 2] = ctx_hi[pos_idx]
+        dst[i * 4 + 3] = ctx_lo[pos_idx]
     if tail_len:
         dst[words * 4:] = src[pos : pos + tail_len]
     return bytes(dst)

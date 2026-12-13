@@ -472,11 +472,24 @@ static void compress_logic_grammar(const uint8_t* src, size_t n, std::vector<uin
     if (words < 256) { out.clear(); return; }
 
     std::vector<uint32_t> seq(words);
+    std::vector<uint16_t> orig_skel(words), orig_ctx(words);
+    std::vector<uint32_t> b_cnt(65536, 0);
+    for (size_t i = 0; i < words; ++i) {
+        uint16_t sk = (uint16_t)(((uint32_t)src[i*4] << 8) | (uint32_t)src[i*4 + 1]);
+        uint16_t cx = (uint16_t)(((uint32_t)src[i*4 + 2] << 8) | (uint32_t)src[i*4 + 3]);
+        seq[i] = sk;
+        orig_skel[i] = sk;
+        orig_ctx[i] = cx;
+        b_cnt[sk]++;
+    }
+    std::vector<uint32_t> b_off(65536, 0);
+    uint32_t run = 0;
+    for (size_t k = 0; k < 65536; ++k) { b_off[k] = run; run += b_cnt[k]; }
     std::vector<uint8_t> ctx_hi(words), ctx_lo(words);
     for (size_t i = 0; i < words; ++i) {
-        seq[i]    = ((uint32_t)src[i*4] << 8) | (uint32_t)src[i*4 + 1];
-        ctx_hi[i] = src[i*4 + 2];
-        ctx_lo[i] = src[i*4 + 3];
+        uint32_t pos_idx = b_off[orig_skel[i]]++;
+        ctx_hi[pos_idx] = (uint8_t)(orig_ctx[i] >> 8);
+        ctx_lo[pos_idx] = (uint8_t)(orig_ctx[i] & 0xFFu);
     }
 
     struct Rule { uint32_t a, b; };
@@ -612,7 +625,9 @@ static bool decompress_logic_grammar(const uint8_t* src, size_t src_len, uint8_t
     if (!decompress_lz_rans(src + pos, l_clo, ctx_lo.data(), words)) return false;
     pos += l_clo;
 
-    // Iterative stack expansion of logic grammar tokens
+    // Iterative stack expansion of logic grammar tokens into skeleton array
+    std::vector<uint16_t> skel_out(words);
+    std::vector<uint32_t> b_cnt(65536, 0);
     size_t w_idx = 0;
     uint32_t stack[512];
     for (uint16_t t = 0; t < tok_cnt; ++t) {
@@ -624,11 +639,9 @@ static bool decompress_logic_grammar(const uint8_t* src, size_t src_len, uint8_t
             uint32_t s = stack[--sp];
             if (s < 0x10000u) {
                 if (w_idx >= words) return false;
-                dst[w_idx * 4 + 0] = (uint8_t)(s >> 8);
-                dst[w_idx * 4 + 1] = (uint8_t)(s & 0xFFu);
-                dst[w_idx * 4 + 2] = ctx_hi[w_idx];
-                dst[w_idx * 4 + 3] = ctx_lo[w_idx];
-                ++w_idx;
+                uint16_t sk = (uint16_t)s;
+                skel_out[w_idx++] = sk;
+                b_cnt[sk]++;
             } else {
                 uint32_t r_idx = s - 0x10000u;
                 if (r_idx >= rule_cnt || sp + 2 > 512) return false;
@@ -638,6 +651,17 @@ static bool decompress_logic_grammar(const uint8_t* src, size_t src_len, uint8_t
         }
     }
     if (w_idx != words) return false;
+    std::vector<uint32_t> b_off(65536, 0);
+    uint32_t run = 0;
+    for (size_t k = 0; k < 65536; ++k) { b_off[k] = run; run += b_cnt[k]; }
+    for (size_t i = 0; i < words; ++i) {
+        uint16_t sk = skel_out[i];
+        uint32_t pos_idx = b_off[sk]++;
+        dst[i * 4 + 0] = (uint8_t)(sk >> 8);
+        dst[i * 4 + 1] = (uint8_t)(sk & 0xFFu);
+        dst[i * 4 + 2] = ctx_hi[pos_idx];
+        dst[i * 4 + 3] = ctx_lo[pos_idx];
+    }
     if (tail_len > 0) std::memcpy(dst + words * 4, src + pos, tail_len);
     return true;
 }
