@@ -1,0 +1,505 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>CARTZ1 Codec Studio</title>
+  <style>
+    :root {
+      --bg: #0b100d;
+      --panel: #131c17;
+      --border: #25382d;
+      --accent: #7ee787;
+      --accent-dim: #238636;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --danger: #f85149;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    .wrap { max-width: 780px; margin: 0 auto; }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 12px;
+      margin-bottom: 18px;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    h1 { font-size: 1.15rem; margin: 0; color: var(--accent); letter-spacing: 0.04em; }
+    .badge {
+      font-size: 0.72rem;
+      padding: 3px 8px;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      color: var(--muted);
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 14px;
+      margin-bottom: 16px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+    }
+    .card h2 {
+      margin: 0 0 8px 0;
+      font-size: 0.95rem;
+      color: var(--accent);
+    }
+    .card p {
+      margin: 0 0 12px 0;
+      font-size: 0.8rem;
+      color: var(--muted);
+    }
+    .drop {
+      display: block;
+      border: 1.5px dashed var(--border);
+      border-radius: 8px;
+      padding: 18px 12px;
+      text-align: center;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+      font-size: 0.82rem;
+    }
+    .drop:hover, .drop.drag {
+      border-color: var(--accent);
+      background: rgba(126, 231, 135, 0.06);
+    }
+    input[type="file"] { display: none; }
+    .btn {
+      display: inline-block;
+      margin-top: 10px;
+      padding: 8px 14px;
+      background: var(--accent-dim);
+      color: #fff;
+      border: none;
+      border-radius: 6px;
+      font-family: inherit;
+      font-size: 0.8rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .log {
+      background: #070b09;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+      font-size: 0.78rem;
+      white-space: pre-wrap;
+      word-break: break-word;
+      min-height: 90px;
+    }
+    .ok { color: var(--accent); }
+    .err { color: var(--danger); }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 8px;
+      font-size: 0.76rem;
+    }
+    td {
+      padding: 5px 6px;
+      border-bottom: 1px solid var(--border);
+    }
+    td:first-child { color: var(--muted); width: 38%; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>CARTZ1 CODEC STUDIO</h1>
+      <span class="badge">32B Header · Deflate-Raw · CRC32 + FNV-1a</span>
+    </header>
+
+    <div class="grid">
+      <div class="card">
+        <h2>1. ENCODE ROM → .CARTZ</h2>
+        <p>Trims trailing 0xFF/0x00 padding, normalizes N64 (.v64/.n64 → .z64), hashes CRC32/FNV-1a, and compresses.</p>
+        <label class="drop" id="dropEncode">
+          Tap or drop ROM (.gb, .gbc, .gba, .nes, .sfc, .n64, .z64, .v64, .md, .bin)
+          <input type="file" id="fileEncode">
+        </label>
+        <button class="btn" id="btnDownloadCartz" disabled>Download .cartz</button>
+      </div>
+
+      <div class="card">
+        <h2>2. DECODE &amp; VERIFY .CARTZ → ROM</h2>
+        <p>Unpacks CARTZ1 container, restores trimmed chip padding, and verifies bit-exact CRC32 + FNV-1a integrity.</p>
+        <label class="drop" id="dropDecode">
+          Tap or drop .cartz container
+          <input type="file" id="fileDecode" accept=".cartz">
+        </label>
+        <button class="btn" id="btnDownloadRom" disabled>Download Restored ROM</button>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom: 14px;">
+      <h2>INSPECTOR METRICS</h2>
+      <div id="metrics" style="font-size: 0.8rem; color: var(--muted);">Load a ROM or .cartz file above to inspect header fields and compression ratio.</div>
+    </div>
+
+    <div class="log" id="log">Ready. Zero external dependencies — all encoding/decoding runs locally in browser memory.</div>
+  </div>
+
+  <script>
+    const MAGIC = new Uint8Array([0x43, 0x41, 0x52, 0x54, 0x5A, 0x31]); // "CARTZ1"
+    const HEADER_SIZE = 32;
+    const CODEC_RAW = 0;
+    const CODEC_DEFLATE = 1;
+    const FLAG_TRIM_FF = 0x08;
+    const FLAG_TRIM_00 = 0x10;
+    const FLAG_N64_NORM = 0x20;
+
+    const SYSTEM_MAP = {
+      bin: 0, gb: 1, gbc: 2, gba: 3,
+      nes: 4, snes: 5, sfc: 5, smc: 5,
+      n64: 6, z64: 6, v64: 6,
+      md: 7, gen: 7, smd: 7
+    };
+    const SYSTEM_NAMES = {
+      0: "BIN", 1: "GB", 2: "GBC", 3: "GBA",
+      4: "NES", 5: "SNES", 6: "N64", 7: "MD"
+    };
+
+    const CRC_TABLE = (() => {
+      const t = new Uint32Array(256);
+      for (let i = 0; i < 256; i++) {
+        let c = i;
+        for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+        t[i] = c >>> 0;
+      }
+      return t;
+    })();
+
+    function crc32(bytes) {
+      let c = 0xFFFFFFFF;
+      for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+      return (c ^ 0xFFFFFFFF) >>> 0;
+    }
+
+    function fnv1a32(bytes) {
+      let h = 2166136261;
+      for (let i = 0; i < bytes.length; i++) {
+        h ^= bytes[i];
+        h = Math.imul(h, 16777619);
+      }
+      return h >>> 0;
+    }
+
+    function hex32(v) {
+      return (v >>> 0).toString(16).padStart(8, "0");
+    }
+
+    function fmtBytes(n) {
+      if (n < 1024) return `${n} B`;
+      if (n < 1048576) return `${(n / 1024).toFixed(2)} KB`;
+      return `${(n / 1048576).toFixed(2)} MB`;
+    }
+
+    function normalizeN64(bytes) {
+      if (bytes.length < 4) return { bytes, swapped: false };
+      const b0 = bytes[0], b1 = bytes[1], b2 = bytes[2], b3 = bytes[3];
+      if (b0 === 0x80 && b1 === 0x37 && b2 === 0x12 && b3 === 0x40) {
+        return { bytes, swapped: false };
+      }
+      if (b0 === 0x37 && b1 === 0x80 && b2 === 0x40 && b3 === 0x12) {
+        const out = new Uint8Array(bytes.length);
+        for (let i = 0; i + 1 < bytes.length; i += 2) {
+          out[i] = bytes[i + 1];
+          out[i + 1] = bytes[i];
+        }
+        return { bytes: out, swapped: true };
+      }
+      if (b0 === 0x40 && b1 === 0x12 && b2 === 0x37 && b3 === 0x80) {
+        const out = new Uint8Array(bytes.length);
+        for (let i = 0; i + 3 < bytes.length; i += 4) {
+          out[i] = bytes[i + 3];
+          out[i + 1] = bytes[i + 2];
+          out[i + 2] = bytes[i + 1];
+          out[i + 3] = bytes[i];
+        }
+        return { bytes: out, swapped: true };
+      }
+      return { bytes, swapped: false };
+    }
+
+    function detectSystemAndTitle(bytes, ext) {
+      ext = (ext || "").toLowerCase().replace(/^\./, "");
+      let sysId = SYSTEM_MAP[ext] ?? 0;
+      let title = "";
+      let outExt = ext || "bin";
+      const dec = new TextDecoder("ascii");
+
+      if (bytes.length >= 4 && bytes[0] === 0x4E && bytes[1] === 0x45 && bytes[2] === 0x53 && bytes[3] === 0x1A) {
+        sysId = 4; outExt = "nes";
+      } else if (bytes.length >= 4 && (
+        (bytes[0] === 0x80 && bytes[1] === 0x37 && bytes[2] === 0x12 && bytes[3] === 0x40) ||
+        (bytes[0] === 0x37 && bytes[1] === 0x80 && bytes[2] === 0x40 && bytes[3] === 0x12) ||
+        (bytes[0] === 0x40 && bytes[1] === 0x12 && bytes[2] === 0x37 && bytes[3] === 0x80)
+      )) {
+        sysId = 6; outExt = "z64";
+        if (bytes.length >= 0x34) title = dec.decode(bytes.subarray(0x20, 0x34)).replace(/[\x00 ]+$/g, "");
+      } else if (bytes.length >= 0x150 && bytes[0x104] === 0xCE && bytes[0x105] === 0xED && bytes[0x106] === 0x66 && bytes[0x107] === 0x66) {
+        sysId = (bytes[0x143] & 0x80) ? 2 : 1;
+        outExt = sysId === 2 ? "gbc" : "gb";
+        title = dec.decode(bytes.subarray(0x134, 0x143)).replace(/[\x00 ]+$/g, "");
+      } else if (bytes.length >= 0xC0 && bytes[0x04] === 0x24 && bytes[0x05] === 0xFF && bytes[0x06] === 0xAE && bytes[0x07] === 0x51) {
+        sysId = 3; outExt = "gba";
+        title = dec.decode(bytes.subarray(0xA0, 0xAC)).replace(/[\x00 ]+$/g, "");
+      } else if (bytes.length >= 0x150 && dec.decode(bytes.subarray(0x100, 0x104)).includes("SEG")) {
+        sysId = 7; outExt = "md";
+        title = dec.decode(bytes.subarray(0x120, 0x150)).replace(/[\x00 ]+$/g, "");
+      }
+
+      return { sysId, title, outExt };
+    }
+
+    function trimTrailingPadding(bytes) {
+      if (bytes.length <= 256) return { trimmed: bytes, flag: 0 };
+      const last = bytes[bytes.length - 1];
+      if (last !== 0xFF && last !== 0x00) return { trimmed: bytes, flag: 0 };
+      let idx = bytes.length;
+      while (idx > 256 && bytes[idx - 1] === last) idx--;
+      if (bytes.length - idx >= 64) {
+        return {
+          trimmed: bytes.subarray(0, idx),
+          flag: last === 0xFF ? FLAG_TRIM_FF : FLAG_TRIM_00
+        };
+      }
+      return { trimmed: bytes, flag: 0 };
+    }
+
+    async function deflateRaw(bytes) {
+      if (!window.CompressionStream) throw new Error("CompressionStream not supported in this browser.");
+      const cs = new CompressionStream("deflate-raw");
+      const stream = new Blob([bytes]).stream().pipeThrough(cs);
+      return new Uint8Array(await new Response(stream).arrayBuffer());
+    }
+
+    async function inflateRaw(bytes) {
+      if (!window.DecompressionStream) throw new Error("DecompressionStream not supported in this browser.");
+      const ds = new DecompressionStream("deflate-raw");
+      const stream = new Blob([bytes]).stream().pipeThrough(ds);
+      return new Uint8Array(await new Response(stream).arrayBuffer());
+    }
+
+    async function encodeCartZ(fileName, inputBytes) {
+      const ext = fileName.includes(".") ? fileName.split(".").pop() : "bin";
+      const stem = fileName.replace(/\.[^.]+$/, "");
+      let { sysId, title, outExt } = detectSystemAndTitle(inputBytes, ext);
+      let flags = 0;
+      let rom = inputBytes;
+
+      if (sysId === 6) {
+        const norm = normalizeN64(rom);
+        rom = norm.bytes;
+        if (norm.swapped) {
+          flags |= FLAG_N64_NORM;
+          ({ title } = detectSystemAndTitle(rom, "z64"));
+        }
+      }
+
+      const origSize = rom.length;
+      const crc = crc32(rom);
+      const fnv = fnv1a32(rom);
+
+      const { trimmed, flag: trimFlag } = trimTrailingPadding(rom);
+      flags |= trimFlag;
+      const trimmedSize = trimmed.length;
+
+      const compressed = await deflateRaw(trimmed);
+      let payload, codec;
+      if (compressed.length < trimmedSize) {
+        payload = compressed;
+        codec = CODEC_DEFLATE;
+      } else {
+        payload = trimmed;
+        codec = CODEC_RAW;
+      }
+      flags |= (codec & 0x07);
+
+      const metaBytes = new TextEncoder().encode(JSON.stringify({
+        name: `${stem}.${outExt}`,
+        title,
+        ext: outExt
+      }));
+
+      const out = new Uint8Array(HEADER_SIZE + metaBytes.length + payload.length);
+      out.set(MAGIC, 0);
+      out[6] = sysId;
+      out[7] = flags;
+      const dv = new DataView(out.buffer);
+      dv.setUint32(8, origSize, true);
+      dv.setUint32(12, trimmedSize, true);
+      dv.setUint32(16, crc, true);
+      dv.setUint32(20, fnv, true);
+      dv.setUint16(24, metaBytes.length, true);
+      out.set(metaBytes, HEADER_SIZE);
+      out.set(payload, HEADER_SIZE + metaBytes.length);
+
+      return {
+        blob: new Blob([out], { type: "application/octet-stream" }),
+        outName: `${stem}.cartz`,
+        info: {
+          mode: "ENCODE",
+          system: SYSTEM_NAMES[sysId] || "BIN",
+          title: title || "(none)",
+          origSize: `${fmtBytes(origSize)} (${origSize} B)`,
+          trimmedSize: `${fmtBytes(trimmedSize)} (${trimmedSize} B)`,
+          packedSize: `${fmtBytes(out.length)} (${out.length} B)`,
+          ratio: `${((out.length / Math.max(1, origSize)) * 100).toFixed(2)}%`,
+          flags: `0x${flags.toString(16).padStart(2, "0")}`,
+          crc32: hex32(crc),
+          fnv1a: hex32(fnv)
+        }
+      };
+    }
+
+    async function decodeCartZ(blobBytes) {
+      if (blobBytes.length < HEADER_SIZE) throw new Error("File too small for CARTZ1 header.");
+      for (let i = 0; i < 6; i++) {
+        if (blobBytes[i] !== MAGIC[i]) throw new Error("Invalid magic header (expected CARTZ1).");
+      }
+      const dv = new DataView(blobBytes.buffer, blobBytes.byteOffset, blobBytes.byteLength);
+      const sysId = blobBytes[6];
+      const flags = blobBytes[7];
+      const origSize = dv.getUint32(8, true);
+      const trimmedSize = dv.getUint32(12, true);
+      const expCrc = dv.getUint32(16, true);
+      const expFnv = dv.getUint32(20, true);
+      const metaLen = dv.getUint16(24, true);
+
+      const metaEnd = HEADER_SIZE + metaLen;
+      if (metaEnd > blobBytes.length) throw new Error("Truncated metadata block.");
+      const meta = metaLen ? JSON.parse(new TextDecoder().decode(blobBytes.subarray(HEADER_SIZE, metaEnd))) : {};
+      const payload = blobBytes.subarray(metaEnd);
+
+      const codec = flags & 0x07;
+      let trimmed;
+      if (codec === CODEC_RAW) trimmed = payload;
+      else if (codec === CODEC_DEFLATE) trimmed = await inflateRaw(payload);
+      else throw new Error(`Unsupported codec ID: ${codec}`);
+
+      if (trimmed.length !== trimmedSize) {
+        throw new Error(`Trimmed size mismatch: got ${trimmed.length}, expected ${trimmedSize}`);
+      }
+
+      const restored = new Uint8Array(origSize);
+      restored.set(trimmed, 0);
+      if (origSize > trimmedSize) {
+        restored.fill((flags & FLAG_TRIM_FF) ? 0xFF : 0x00, trimmedSize, origSize);
+      }
+
+      const gotCrc = crc32(restored);
+      const gotFnv = fnv1a32(restored);
+      if (gotCrc !== expCrc || gotFnv !== expFnv) {
+        throw new Error(`Checksum failed! CRC ${hex32(gotCrc)}/${hex32(expCrc)}, FNV ${hex32(gotFnv)}/${hex32(expFnv)}`);
+      }
+
+      return {
+        blob: new Blob([restored], { type: "application/octet-stream" }),
+        outName: meta.name || `restored.${meta.ext || "bin"}`,
+        info: {
+          mode: "DECODE + VERIFIED",
+          system: SYSTEM_NAMES[sysId] || "BIN",
+          title: meta.title || "(none)",
+          restoredName: meta.name || "(default)",
+          packedSize: `${fmtBytes(blobBytes.length)} (${blobBytes.length} B)`,
+          origSize: `${fmtBytes(origSize)} (${origSize} B)`,
+          flags: `0x${flags.toString(16).padStart(2, "0")}`,
+          crc32: `${hex32(gotCrc)} (MATCH)`,
+          fnv1a: `${hex32(gotFnv)} (MATCH)`
+        }
+      };
+    }
+
+    const logEl = document.getElementById("log");
+    const metricsEl = document.getElementById("metrics");
+    const btnDownloadCartz = document.getElementById("btnDownloadCartz");
+    const btnDownloadRom = document.getElementById("btnDownloadRom");
+    let encodedResult = null;
+    let decodedResult = null;
+
+    function renderMetrics(info) {
+      const rows = Object.entries(info).map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join("");
+      metricsEl.innerHTML = `<table>${rows}</table>`;
+    }
+
+    function setLog(msg, ok = true) {
+      logEl.innerHTML = `<span class="${ok ? "ok" : "err"}">${msg}</span>`;
+    }
+
+    function triggerDownload(blob, filename) {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    }
+
+    async function handleEncodeFile(file) {
+      if (!file) return;
+      try {
+        setLog(`Encoding ${file.name}...`);
+        const buf = new Uint8Array(await file.arrayBuffer());
+        encodedResult = await encodeCartZ(file.name, buf);
+        btnDownloadCartz.disabled = false;
+        renderMetrics(encodedResult.info);
+        setLog(`Encoded ${file.name} -> ${encodedResult.outName} (${encodedResult.info.ratio} of original).`);
+      } catch (e) {
+        setLog(`Encode error: ${e.message}`, false);
+      }
+    }
+
+    async function handleDecodeFile(file) {
+      if (!file) return;
+      try {
+        setLog(`Decoding & verifying ${file.name}...`);
+        const buf = new Uint8Array(await file.arrayBuffer());
+        decodedResult = await decodeCartZ(buf);
+        btnDownloadRom.disabled = false;
+        renderMetrics(decodedResult.info);
+        setLog(`Verified ${file.name} -> ${decodedResult.outName} (100% bit-exact CRC32 & FNV-1a match).`);
+      } catch (e) {
+        setLog(`Decode error: ${e.message}`, false);
+      }
+    }
+
+    function bindDrop(labelId, inputId, handler) {
+      const label = document.getElementById(labelId);
+      const input = document.getElementById(inputId);
+      input.addEventListener("change", () => handler(input.files[0]));
+      label.addEventListener("dragover", e => { e.preventDefault(); label.classList.add("drag"); });
+      label.addEventListener("dragleave", () => label.classList.remove("drag"));
+      label.addEventListener("drop", e => {
+        e.preventDefault();
+        label.classList.remove("drag");
+        if (e.dataTransfer.files[0]) handler(e.dataTransfer.files[0]);
+      });
+    }
+
+    bindDrop("dropEncode", "fileEncode", handleEncodeFile);
+    bindDrop("dropDecode", "fileDecode", handleDecodeFile);
+    btnDownloadCartz.addEventListener("click", () => encodedResult && triggerDownload(encodedResult.blob, encodedResult.outName));
+    btnDownloadRom.addEventListener("click", () => decodedResult && triggerDownload(decodedResult.blob, decodedResult.outName));
+  </script>
+</body>
+</html>
