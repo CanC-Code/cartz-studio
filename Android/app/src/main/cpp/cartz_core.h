@@ -15,7 +15,8 @@ typedef enum {
     CARTZ_MODE_CONST       = 1,
     CARTZ_MODE_LZ_RANS     = 2,
     CARTZ_MODE_WORD32_RANS = 3,
-    CARTZ_MODE_DPCM16_RANS = 4
+    CARTZ_MODE_DPCM16_RANS   = 4,
+    CARTZ_MODE_LOGIC_GRAMMAR = 5
 } CartzPageMode;
 
 typedef struct {

@@ -18,6 +18,127 @@ MODE_LZ_RANS = 2
 MODE_WORD32_RANS = 3
 MODE_DPCM16_RANS = 4
 
+MODE_LOGIC_GRAMMAR = 5
+
+def compress_logic_grammar(src: bytes) -> bytes | None:
+    from collections import Counter
+    n = len(src)
+    words = n // 4
+    if words < 256:
+        return None
+    seq = [(src[i * 4] << 8) | src[i * 4 + 1] for i in range(words)]
+    ctx_hi = bytes(src[i * 4 + 2] for i in range(words))
+    ctx_lo = bytes(src[i * 4 + 3] for i in range(words))
+
+    rules = []
+    for _ in range(256):
+        if len(seq) < 32:
+            break
+        pairs = Counter(zip(seq, seq[1:]))
+        if not pairs:
+            break
+        (a, b), count = pairs.most_common(1)[0]
+        if count < 6:
+            break
+        sym = 0x10000 + len(rules)
+        rules.append((a, b))
+        new_seq = []
+        i = 0
+        while i < len(seq):
+            if i + 1 < len(seq) and seq[i] == a and seq[i + 1] == b:
+                new_seq.append(sym)
+                i += 2
+            else:
+                new_seq.append(seq[i])
+                i += 1
+        seq = new_seq
+
+    if not rules:
+        return None
+
+    flag_bytes = (len(seq) + 7) // 8
+    sym_lo = bytes(s & 0xFF for s in seq)
+    sym_hi = bytes((s >> 8) & 0xFF for s in seq)
+    sym_flg = bytearray(flag_bytes)
+    for i, s in enumerate(seq):
+        if s >= 0x10000:
+            sym_flg[i >> 3] |= 1 << (i & 7)
+
+    c_slo = compress_lz_rans(sym_lo)
+    c_shi = compress_lz_rans(sym_hi)
+    c_sflg = compress_lz_rans(bytes(sym_flg))
+    c_chi = compress_lz_rans(ctx_hi)
+    c_clo = compress_lz_rans(ctx_lo)
+
+    out = bytearray(struct.pack("<HHIIIII", len(rules), len(seq), len(c_slo), len(c_shi), len(c_sflg), len(c_chi), len(c_clo)))
+    for a, b in rules:
+        flags = (1 if a >= 0x10000 else 0) | (2 if b >= 0x10000 else 0)
+        out.extend(struct.pack("<HHB", a & 0xFFFF, b & 0xFFFF, flags))
+    out.extend(c_slo)
+    out.extend(c_shi)
+    out.extend(c_sflg)
+    out.extend(c_chi)
+    out.extend(c_clo)
+    out.extend(src[words * 4:])
+    return bytes(out)
+
+def decompress_logic_grammar(src: bytes, dst_len: int) -> bytes:
+    words = dst_len // 4
+    tail_len = dst_len - words * 4
+    if len(src) < 24 + tail_len:
+        raise ValueError("Truncated logic grammar stream")
+    rule_cnt, tok_cnt, l_slo, l_shi, l_sflg, l_chi, l_clo = struct.unpack_from("<HHIIIII", src, 0)
+    pos = 24 + rule_cnt * 5
+    if pos + l_slo + l_shi + l_sflg + l_chi + l_clo + tail_len != len(src):
+        raise ValueError("Corrupt logic grammar lengths")
+
+    rules = []
+    for i in range(rule_cnt):
+        a_lo, b_lo, flags = struct.unpack_from("<HHB", src, 24 + i * 5)
+        a = a_lo | (0x10000 if (flags & 1) else 0)
+        b = b_lo | (0x10000 if (flags & 2) else 0)
+        if a >= 0x10000 + i or b >= 0x10000 + i:
+            raise ValueError("Cyclic logic grammar rule")
+        rules.append((a, b))
+
+    flag_bytes = (tok_cnt + 7) // 8
+    sym_lo = decompress_lz_rans(src[pos : pos + l_slo], tok_cnt)
+    pos += l_slo
+    sym_hi = decompress_lz_rans(src[pos : pos + l_shi], tok_cnt)
+    pos += l_shi
+    sym_flg = decompress_lz_rans(src[pos : pos + l_sflg], flag_bytes)
+    pos += l_sflg
+    ctx_hi = decompress_lz_rans(src[pos : pos + l_chi], words)
+    pos += l_chi
+    ctx_lo = decompress_lz_rans(src[pos : pos + l_clo], words)
+    pos += l_clo
+
+    dst = bytearray(dst_len)
+    w_idx = 0
+    for t in range(tok_cnt):
+        root = sym_lo[t] | (sym_hi[t] << 8) | (0x10000 if (sym_flg[t >> 3] & (1 << (t & 7))) else 0)
+        stack = [root]
+        while stack:
+            s = stack.pop()
+            if s < 0x10000:
+                if w_idx >= words:
+                    raise ValueError("Logic grammar word overflow")
+                dst[w_idx * 4 + 0] = (s >> 8) & 0xFF
+                dst[w_idx * 4 + 1] = s & 0xFF
+                dst[w_idx * 4 + 2] = ctx_hi[w_idx]
+                dst[w_idx * 4 + 3] = ctx_lo[w_idx]
+                w_idx += 1
+            else:
+                a, b = rules[s - 0x10000]
+                stack.append(b)
+                stack.append(a)
+    if w_idx != words:
+        raise ValueError("Logic grammar word underflow")
+    if tail_len:
+        dst[words * 4:] = src[pos : pos + tail_len]
+    return bytes(dst)
+
+
 FLAG_TRIM_FF = 0x08
 FLAG_TRIM_00 = 0x10
 FLAG_N64_V64 = 0x20
@@ -430,6 +551,8 @@ def decode_page(comp: bytes, mode: int, page_len: int) -> bytes:
         return filter_word32_inverse(decompress_lz_rans(comp, page_len))
     if mode == MODE_DPCM16_RANS:
         return filter_dpcm16_inverse(decompress_lz_rans(comp, page_len))
+    if mode == MODE_LOGIC_GRAMMAR:
+        return decompress_logic_grammar(comp, page_len)
     raise ValueError(f"Unsupported page mode: {mode}")
 
 def pack_bytes(raw: bytes, filename: str = "rom.bin") -> tuple[bytes, dict]:
@@ -452,7 +575,7 @@ def pack_bytes(raw: bytes, filename: str = "rom.bin") -> tuple[bytes, dict]:
 
     table = bytearray()
     payload = bytearray()
-    mode_counts = {MODE_RAW: 0, MODE_CONST: 0, MODE_LZ_RANS: 0, MODE_WORD32_RANS: 0, MODE_DPCM16_RANS: 0}
+    mode_counts = {MODE_RAW: 0, MODE_CONST: 0, MODE_LZ_RANS: 0, MODE_WORD32_RANS: 0, MODE_DPCM16_RANS: 0, MODE_LOGIC_GRAMMAR: 0}
 
     for idx in range(page_count):
         off = idx * PAGE_SIZE
@@ -484,6 +607,10 @@ def pack_bytes(raw: bytes, filename: str = "rom.bin") -> tuple[bytes, dict]:
                     cand_dpcm = compress_lz_rans(filter_dpcm16_forward(page))
                     if len(cand_dpcm) < len(stored):
                         mode, stored = MODE_DPCM16_RANS, cand_dpcm
+                if plen >= 1024 and sys_id in (6, 3, 10, 7):
+                    cand_logic = compress_logic_grammar(page)
+                    if cand_logic is not None and len(cand_logic) < len(stored):
+                        mode, stored = MODE_LOGIC_GRAMMAR, cand_logic
 
         mode_counts[mode] += 1
         stored_sz_field = 0 if len(stored) == PAGE_SIZE else len(stored)

@@ -463,6 +463,185 @@ static bool decompress_lz_rans(const uint8_t* src, size_t src_len, uint8_t* dst,
     return lz77_decode(src + 1, src_len - 1, dst, dst_len);
 }
 
+
+// ---- Logic Sub-Square-Root Grammar Codec (MODE_LOGIC_GRAMMAR = 5) ----
+// Factors 32-bit instructions/commands into (16-bit Action/Register Skeleton, 16-bit Context Operand)
+// and induces a Re-Pair grammar of recurring logic sequences ("Sub-Square Roots").
+static void compress_logic_grammar(const uint8_t* src, size_t n, std::vector<uint8_t>& out) {
+    size_t words = n / 4;
+    if (words < 256) { out.clear(); return; }
+
+    std::vector<uint32_t> seq(words);
+    std::vector<uint8_t> ctx_hi(words), ctx_lo(words);
+    for (size_t i = 0; i < words; ++i) {
+        seq[i]    = ((uint32_t)src[i*4] << 8) | (uint32_t)src[i*4 + 1];
+        ctx_hi[i] = src[i*4 + 2];
+        ctx_lo[i] = src[i*4 + 3];
+    }
+
+    struct Rule { uint32_t a, b; };
+    std::vector<Rule> rules;
+    rules.reserve(256);
+
+    // Fast flat hash table for bigram counts (symbol domain < 0x10200)
+    std::vector<uint32_t> pair_key(16384, 0xFFFFFFFFu);
+    std::vector<uint16_t> pair_cnt(16384, 0);
+
+    for (uint32_t iter = 0; iter < 256; ++iter) {
+        if (seq.size() < 32) break;
+        std::fill(pair_key.begin(), pair_key.end(), 0xFFFFFFFFu);
+        std::fill(pair_cnt.begin(), pair_cnt.end(), 0);
+
+        uint32_t best_a = 0, best_b = 0;
+        uint16_t best_c = 0;
+
+        for (size_t i = 0; i + 1 < seq.size(); ++i) {
+            uint32_t a = seq[i], b = seq[i + 1];
+            uint32_t k = ((a & 0x1FFFFu) << 15) ^ (b & 0x1FFFFu);
+            uint32_t h = (a * 2654435761u ^ (b * 40503u)) & 16383u;
+            for (int probe = 0; probe < 16; ++probe) {
+                uint32_t slot = (h + probe) & 16383u;
+                if (pair_key[slot] == 0xFFFFFFFFu) {
+                    pair_key[slot] = k;
+                    pair_cnt[slot] = 1;
+                    break;
+                } else if (pair_key[slot] == k) {
+                    uint16_t c = ++pair_cnt[slot];
+                    if (c > best_c) { best_c = c; best_a = a; best_b = b; }
+                    break;
+                }
+            }
+        }
+
+        if (best_c < 6) break;
+        uint32_t sym = 0x10000u + (uint32_t)rules.size();
+        rules.push_back({best_a, best_b});
+
+        size_t w = 0;
+        for (size_t r = 0; r < seq.size(); ) {
+            if (r + 1 < seq.size() && seq[r] == best_a && seq[r + 1] == best_b) {
+                seq[w++] = sym;
+                r += 2;
+            } else {
+                seq[w++] = seq[r++];
+            }
+        }
+        seq.resize(w);
+    }
+
+    if (rules.empty()) { out.clear(); return; }
+
+    size_t flag_bytes = (seq.size() + 7) / 8;
+    std::vector<uint8_t> sym_lo(seq.size()), sym_hi(seq.size()), sym_flg(flag_bytes, 0);
+    for (size_t i = 0; i < seq.size(); ++i) {
+        sym_lo[i] = (uint8_t)(seq[i] & 0xFFu);
+        sym_hi[i] = (uint8_t)((seq[i] >> 8) & 0xFFu);
+        if (seq[i] >= 0x10000u) sym_flg[i >> 3] |= (uint8_t)(1u << (i & 7u));
+    }
+
+    std::vector<uint8_t> c_slo, c_shi, c_sflg, c_chi, c_clo;
+    compress_lz_rans(sym_lo.data(), sym_lo.size(), c_slo);
+    compress_lz_rans(sym_hi.data(), sym_hi.size(), c_shi);
+    compress_lz_rans(sym_flg.data(), sym_flg.size(), c_sflg);
+    compress_lz_rans(ctx_hi.data(), ctx_hi.size(), c_chi);
+    compress_lz_rans(ctx_lo.data(), ctx_lo.size(), c_clo);
+
+    out.clear();
+    uint8_t hdr[24];
+    write_u16(hdr + 0, (uint16_t)rules.size());
+    write_u16(hdr + 2, (uint16_t)seq.size());
+    write_u32(hdr + 4, (uint32_t)c_slo.size());
+    write_u32(hdr + 8, (uint32_t)c_shi.size());
+    write_u32(hdr + 12, (uint32_t)c_sflg.size());
+    write_u32(hdr + 16, (uint32_t)c_chi.size());
+    write_u32(hdr + 20, (uint32_t)c_clo.size());
+    out.insert(out.end(), hdr, hdr + 24);
+
+    for (const auto& r : rules) {
+        uint8_t rb[5];
+        write_u16(rb + 0, (uint16_t)(r.a & 0xFFFFu));
+        write_u16(rb + 2, (uint16_t)(r.b & 0xFFFFu));
+        rb[4] = (uint8_t)(((r.a >= 0x10000u) ? 1u : 0u) | ((r.b >= 0x10000u) ? 2u : 0u));
+        out.insert(out.end(), rb, rb + 5);
+    }
+
+    out.insert(out.end(), c_slo.begin(), c_slo.end());
+    out.insert(out.end(), c_shi.begin(), c_shi.end());
+    out.insert(out.end(), c_sflg.begin(), c_sflg.end());
+    out.insert(out.end(), c_chi.begin(), c_chi.end());
+    out.insert(out.end(), c_clo.begin(), c_clo.end());
+    for (size_t rem = words * 4; rem < n; ++rem) out.push_back(src[rem]);
+}
+
+static bool decompress_logic_grammar(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst_len) {
+    size_t words = dst_len / 4;
+    size_t tail_len = dst_len - words * 4;
+    if (src_len < 24 + tail_len) return false;
+
+    uint16_t rule_cnt = read_u16(src + 0);
+    uint16_t tok_cnt  = read_u16(src + 2);
+    uint32_t l_slo    = read_u32(src + 4);
+    uint32_t l_shi    = read_u32(src + 8);
+    uint32_t l_sflg   = read_u32(src + 12);
+    uint32_t l_chi    = read_u32(src + 16);
+    uint32_t l_clo    = read_u32(src + 20);
+
+    size_t pos = 24 + (size_t)rule_cnt * 5;
+    if (pos + l_slo + l_shi + l_sflg + l_chi + l_clo + tail_len != src_len) return false;
+
+    struct Rule { uint32_t a, b; };
+    std::vector<Rule> rules(rule_cnt);
+    for (uint16_t i = 0; i < rule_cnt; ++i) {
+        const uint8_t* rb = src + 24 + i * 5;
+        uint32_t a = read_u16(rb + 0) | ((rb[4] & 1u) ? 0x10000u : 0u);
+        uint32_t b = read_u16(rb + 2) | ((rb[4] & 2u) ? 0x10000u : 0u);
+        if (a >= 0x10000u + i || b >= 0x10000u + i) return false; // Acyclic DAG check
+        rules[i] = {a, b};
+    }
+
+    size_t flag_bytes = ((size_t)tok_cnt + 7) / 8;
+    std::vector<uint8_t> sym_lo(tok_cnt), sym_hi(tok_cnt), sym_flg(flag_bytes), ctx_hi(words), ctx_lo(words);
+    if (!decompress_lz_rans(src + pos, l_slo, sym_lo.data(), tok_cnt)) return false;
+    pos += l_slo;
+    if (!decompress_lz_rans(src + pos, l_shi, sym_hi.data(), tok_cnt)) return false;
+    pos += l_shi;
+    if (!decompress_lz_rans(src + pos, l_sflg, sym_flg.data(), flag_bytes)) return false;
+    pos += l_sflg;
+    if (!decompress_lz_rans(src + pos, l_chi, ctx_hi.data(), words)) return false;
+    pos += l_chi;
+    if (!decompress_lz_rans(src + pos, l_clo, ctx_lo.data(), words)) return false;
+    pos += l_clo;
+
+    // Iterative stack expansion of logic grammar tokens
+    size_t w_idx = 0;
+    uint32_t stack[512];
+    for (uint16_t t = 0; t < tok_cnt; ++t) {
+        uint32_t root = (uint32_t)sym_lo[t] | ((uint32_t)sym_hi[t] << 8) |
+                        ((sym_flg[t >> 3] & (1u << (t & 7u))) ? 0x10000u : 0u);
+        int sp = 0;
+        stack[sp++] = root;
+        while (sp > 0) {
+            uint32_t s = stack[--sp];
+            if (s < 0x10000u) {
+                if (w_idx >= words) return false;
+                dst[w_idx * 4 + 0] = (uint8_t)(s >> 8);
+                dst[w_idx * 4 + 1] = (uint8_t)(s & 0xFFu);
+                dst[w_idx * 4 + 2] = ctx_hi[w_idx];
+                dst[w_idx * 4 + 3] = ctx_lo[w_idx];
+                ++w_idx;
+            } else {
+                uint32_t r_idx = s - 0x10000u;
+                if (r_idx >= rule_cnt || sp + 2 > 512) return false;
+                stack[sp++] = rules[r_idx].b;
+                stack[sp++] = rules[r_idx].a;
+            }
+        }
+    }
+    if (w_idx != words) return false;
+    if (tail_len > 0) std::memcpy(dst + words * 4, src + pos, tail_len);
+    return true;
+}
+
 static bool decode_page(const uint8_t* comp, size_t comp_len, uint8_t mode, uint8_t* dst, size_t page_len) {
     if (mode == CARTZ_MODE_RAW) {
         if (comp_len != page_len) return false;
@@ -488,6 +667,9 @@ static bool decode_page(const uint8_t* comp, size_t comp_len, uint8_t mode, uint
         if (!decompress_lz_rans(comp, comp_len, filtered.data(), page_len)) return false;
         filter_dpcm16_inverse(filtered.data(), page_len, dst);
         return true;
+    }
+    if (mode == CARTZ_MODE_LOGIC_GRAMMAR) {
+        return decompress_logic_grammar(comp, comp_len, dst, page_len);
     }
     return false;
 }
@@ -574,7 +756,7 @@ extern "C" bool cartz2_pack(
         uint8_t best_mode = CARTZ_MODE_RAW;
         const uint8_t* best_ptr = page;
         size_t best_len = plen;
-        std::vector<uint8_t> cand_lz, cand_w32, cand_dpcm, tmp_filter;
+        std::vector<uint8_t> cand_lz, cand_w32, cand_dpcm, cand_logic, tmp_filter;
 
         // Only run LZ+rANS candidates if page exhibits symbol skew
         if (plen >= 64 && max_bin > (plen / 128u)) {
@@ -602,6 +784,15 @@ extern "C" bool cartz2_pack(
                     best_mode = CARTZ_MODE_DPCM16_RANS;
                     best_ptr = cand_dpcm.data();
                     best_len = cand_dpcm.size();
+                }
+            }
+
+            if (plen >= 1024 && (sys == 6 || sys == 3 || sys == 10 || sys == 7)) {
+                compress_logic_grammar(page, plen, cand_logic);
+                if (!cand_logic.empty() && cand_logic.size() < best_len) {
+                    best_mode = CARTZ_MODE_LOGIC_GRAMMAR;
+                    best_ptr = cand_logic.data();
+                    best_len = cand_logic.size();
                 }
             }
         }
