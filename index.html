@@ -123,15 +123,15 @@
   <div class="wrap">
     <header>
       <h1>CARTZ1 CODEC STUDIO</h1>
-      <span class="badge">32B Header · Deflate-Raw · CRC32 + FNV-1a</span>
+      <span class="badge">16 Systems · 32B Header · Bit-Exact CRC32 + FNV-1a</span>
     </header>
 
     <div class="grid">
       <div class="card">
         <h2>1. ENCODE ROM → .CARTZ</h2>
-        <p>Trims trailing 0xFF/0x00 padding, normalizes N64 (.v64/.n64 → .z64), hashes CRC32/FNV-1a, and compresses.</p>
+        <p>Detects 16 cartridge systems, trims trailing 0xFF/0x00 padding, normalizes N64 (.v64/.n64 → .z64), and compresses losslessly.</p>
         <label class="drop" id="dropEncode">
-          Tap or drop ROM (.gb, .gbc, .gba, .nes, .sfc, .n64, .z64, .v64, .md, .bin)
+          Tap or drop ROM (.gb, .gbc, .gba, .nes, .sfc, .smc, .n64, .z64, .v64, .md, .sms, .gg, .nds, .pce, .ngp, .ws, .lnx, .a26)
           <input type="file" id="fileEncode">
         </label>
         <button class="btn" id="btnDownloadCartz" disabled>Download .cartz</button>
@@ -139,7 +139,7 @@
 
       <div class="card">
         <h2>2. DECODE &amp; VERIFY .CARTZ → ROM</h2>
-        <p>Unpacks CARTZ1 container, restores trimmed chip padding, and verifies bit-exact CRC32 + FNV-1a integrity.</p>
+        <p>Unpacks CARTZ1 container, restores original chip padding and N64 endianness, and verifies CRC32 + FNV-1a integrity.</p>
         <label class="drop" id="dropDecode">
           Tap or drop .cartz container
           <input type="file" id="fileDecode" accept=".cartz">
@@ -163,17 +163,32 @@
     const CODEC_DEFLATE = 1;
     const FLAG_TRIM_FF = 0x08;
     const FLAG_TRIM_00 = 0x10;
-    const FLAG_N64_NORM = 0x20;
+    const FLAG_N64_V64 = 0x20;
+    const FLAG_N64_N64 = 0x40;
 
     const SYSTEM_MAP = {
-      bin: 0, gb: 1, gbc: 2, gba: 3,
-      nes: 4, snes: 5, sfc: 5, smc: 5,
+      bin: 0,
+      gb: 1,
+      gbc: 2,
+      gba: 3,
+      nes: 4, fds: 4, unf: 4,
+      snes: 5, sfc: 5, smc: 5,
       n64: 6, z64: 6, v64: 6,
-      md: 7, gen: 7, smd: 7
+      md: 7, gen: 7, smd: 7, "32x": 7,
+      sms: 8,
+      gg: 9,
+      nds: 10,
+      pce: 11,
+      ngp: 12, ngc: 12,
+      ws: 13, wsc: 13,
+      lnx: 14,
+      a26: 15, a78: 15
     };
     const SYSTEM_NAMES = {
       0: "BIN", 1: "GB", 2: "GBC", 3: "GBA",
-      4: "NES", 5: "SNES", 6: "N64", 7: "MD"
+      4: "NES", 5: "SNES", 6: "N64", 7: "MD",
+      8: "SMS", 9: "GG", 10: "NDS", 11: "PCE",
+      12: "NGP", 13: "WS", 14: "LYNX", 15: "ATARI"
     };
 
     const CRC_TABLE = (() => {
@@ -211,31 +226,48 @@
       return `${(n / 1048576).toFixed(2)} MB`;
     }
 
+    function swapV64(bytes) {
+      const out = new Uint8Array(bytes);
+      const limit = out.length - (out.length % 2);
+      for (let i = 0; i < limit; i += 2) {
+        out[i] = bytes[i + 1];
+        out[i + 1] = bytes[i];
+      }
+      return out;
+    }
+
+    function swapN64Le(bytes) {
+      const out = new Uint8Array(bytes);
+      const limit = out.length - (out.length % 4);
+      for (let i = 0; i < limit; i += 4) {
+        out[i] = bytes[i + 3];
+        out[i + 1] = bytes[i + 2];
+        out[i + 2] = bytes[i + 1];
+        out[i + 3] = bytes[i];
+      }
+      return out;
+    }
+
     function normalizeN64(bytes) {
-      if (bytes.length < 4) return { bytes, swapped: false };
+      if (bytes.length < 4) return { bytes, flag: 0 };
       const b0 = bytes[0], b1 = bytes[1], b2 = bytes[2], b3 = bytes[3];
-      if (b0 === 0x80 && b1 === 0x37 && b2 === 0x12 && b3 === 0x40) {
-        return { bytes, swapped: false };
-      }
-      if (b0 === 0x37 && b1 === 0x80 && b2 === 0x40 && b3 === 0x12) {
-        const out = new Uint8Array(bytes.length);
-        for (let i = 0; i + 1 < bytes.length; i += 2) {
-          out[i] = bytes[i + 1];
-          out[i + 1] = bytes[i];
-        }
-        return { bytes: out, swapped: true };
-      }
-      if (b0 === 0x40 && b1 === 0x12 && b2 === 0x37 && b3 === 0x80) {
-        const out = new Uint8Array(bytes.length);
-        for (let i = 0; i + 3 < bytes.length; i += 4) {
-          out[i] = bytes[i + 3];
-          out[i + 1] = bytes[i + 2];
-          out[i + 2] = bytes[i + 1];
-          out[i + 3] = bytes[i];
-        }
-        return { bytes: out, swapped: true };
-      }
-      return { bytes, swapped: false };
+      if (b0 === 0x80 && b1 === 0x37 && b2 === 0x12 && b3 === 0x40) return { bytes, flag: 0 };
+      if (b0 === 0x37 && b1 === 0x80 && b2 === 0x40 && b3 === 0x12) return { bytes: swapV64(bytes), flag: FLAG_N64_V64 };
+      if (b0 === 0x40 && b1 === 0x12 && b2 === 0x37 && b3 === 0x80) return { bytes: swapN64Le(bytes), flag: FLAG_N64_N64 };
+      return { bytes, flag: 0 };
+    }
+
+    function restoreN64Endian(bytes, flags) {
+      if (flags & FLAG_N64_V64) return swapV64(bytes);
+      if (flags & FLAG_N64_N64) return swapN64Le(bytes);
+      return bytes;
+    }
+
+    function scoreSnesHeader(bytes, offset) {
+      if (bytes.length < offset + 32) return false;
+      const comp = bytes[offset + 28] | (bytes[offset + 29] << 8);
+      const chksum = bytes[offset + 30] | (bytes[offset + 31] << 8);
+      return ((comp ^ chksum) === 0xFFFF) && chksum !== 0;
     }
 
     function detectSystemAndTitle(bytes, ext) {
@@ -246,14 +278,16 @@
       const dec = new TextDecoder("ascii");
 
       if (bytes.length >= 4 && bytes[0] === 0x4E && bytes[1] === 0x45 && bytes[2] === 0x53 && bytes[3] === 0x1A) {
-        sysId = 4; outExt = "nes";
+        sysId = 4; outExt = (ext === "nes" || ext === "unf") ? ext : "nes";
       } else if (bytes.length >= 4 && (
         (bytes[0] === 0x80 && bytes[1] === 0x37 && bytes[2] === 0x12 && bytes[3] === 0x40) ||
         (bytes[0] === 0x37 && bytes[1] === 0x80 && bytes[2] === 0x40 && bytes[3] === 0x12) ||
         (bytes[0] === 0x40 && bytes[1] === 0x12 && bytes[2] === 0x37 && bytes[3] === 0x80)
       )) {
-        sysId = 6; outExt = "z64";
-        if (bytes.length >= 0x34) title = dec.decode(bytes.subarray(0x20, 0x34)).replace(/[\x00 ]+$/g, "");
+        sysId = 6;
+        outExt = (ext === "z64" || ext === "v64" || ext === "n64") ? ext : "z64";
+        const z64 = normalizeN64(bytes.subarray(0, 0x40)).bytes;
+        if (z64.length >= 0x34) title = dec.decode(z64.subarray(0x20, 0x34)).replace(/[\x00 ]+$/g, "");
       } else if (bytes.length >= 0x150 && bytes[0x104] === 0xCE && bytes[0x105] === 0xED && bytes[0x106] === 0x66 && bytes[0x107] === 0x66) {
         sysId = (bytes[0x143] & 0x80) ? 2 : 1;
         outExt = sysId === 2 ? "gbc" : "gb";
@@ -261,9 +295,29 @@
       } else if (bytes.length >= 0xC0 && bytes[0x04] === 0x24 && bytes[0x05] === 0xFF && bytes[0x06] === 0xAE && bytes[0x07] === 0x51) {
         sysId = 3; outExt = "gba";
         title = dec.decode(bytes.subarray(0xA0, 0xAC)).replace(/[\x00 ]+$/g, "");
+      } else if (bytes.length >= 0x160 && bytes[0xC0] === 0x24 && bytes[0xC1] === 0xFF && bytes[0xC2] === 0xAE && bytes[0xC3] === 0x51 && ext === "nds") {
+        sysId = 10; outExt = "nds";
+        title = dec.decode(bytes.subarray(0x00, 0x0C)).replace(/[\x00 ]+$/g, "");
       } else if (bytes.length >= 0x150 && dec.decode(bytes.subarray(0x100, 0x104)).includes("SEG")) {
-        sysId = 7; outExt = "md";
+        sysId = 7;
+        outExt = (ext === "md" || ext === "gen" || ext === "32x") ? ext : "md";
         title = dec.decode(bytes.subarray(0x120, 0x150)).replace(/[\x00 ]+$/g, "");
+      } else if (bytes.length >= 0x8000 && dec.decode(bytes.subarray(0x7FF0, 0x7FF8)) === "TMR SEGA") {
+        sysId = ext === "gg" ? 9 : 8;
+        outExt = sysId === 9 ? "gg" : "sms";
+      } else if (bytes.length >= 4 && dec.decode(bytes.subarray(0, 4)) === "LYNX") {
+        sysId = 14; outExt = "lnx";
+        if (bytes.length >= 0x2A) title = dec.decode(bytes.subarray(0x0A, 0x2A)).replace(/[\x00 ]+$/g, "");
+      } else if (bytes.length >= 0x10020) {
+        const smcShift = (bytes.length % 1024 === 512) ? 512 : 0;
+        for (const base of [0x7FC0 + smcShift, 0xFFC0 + smcShift]) {
+          if (scoreSnesHeader(bytes, base)) {
+            sysId = 5;
+            outExt = (ext === "sfc" || ext === "smc") ? ext : "sfc";
+            title = dec.decode(bytes.subarray(base, base + 21)).replace(/[\x00 ]+$/g, "");
+            break;
+          }
+        }
       }
 
       return { sysId, title, outExt };
@@ -299,26 +353,24 @@
     }
 
     async function encodeCartZ(fileName, inputBytes) {
-      const ext = fileName.includes(".") ? fileName.split(".").pop() : "bin";
-      const stem = fileName.replace(/\.[^.]+$/, "");
-      let { sysId, title, outExt } = detectSystemAndTitle(inputBytes, ext);
-      let flags = 0;
-      let rom = inputBytes;
+      const hasExt = fileName.includes(".");
+      const ext = hasExt ? fileName.split(".").pop() : "bin";
+      const stem = hasExt ? fileName.replace(/\.[^.]+$/, "") : fileName;
+      const { sysId, title, outExt } = detectSystemAndTitle(inputBytes, ext);
 
+      const origSize = inputBytes.length;
+      const crc = crc32(inputBytes);
+      const fnv = fnv1a32(inputBytes);
+
+      let flags = 0;
+      let working = inputBytes;
       if (sysId === 6) {
-        const norm = normalizeN64(rom);
-        rom = norm.bytes;
-        if (norm.swapped) {
-          flags |= FLAG_N64_NORM;
-          ({ title } = detectSystemAndTitle(rom, "z64"));
-        }
+        const norm = normalizeN64(working);
+        working = norm.bytes;
+        flags |= norm.flag;
       }
 
-      const origSize = rom.length;
-      const crc = crc32(rom);
-      const fnv = fnv1a32(rom);
-
-      const { trimmed, flag: trimFlag } = trimTrailingPadding(rom);
+      const { trimmed, flag: trimFlag } = trimTrailingPadding(working);
       flags |= trimFlag;
       const trimmedSize = trimmed.length;
 
@@ -334,7 +386,7 @@
       flags |= (codec & 0x07);
 
       const metaBytes = new TextEncoder().encode(JSON.stringify({
-        name: `${stem}.${outExt}`,
+        name: hasExt ? fileName : `${stem}.${outExt}`,
         title,
         ext: outExt
       }));
@@ -399,10 +451,13 @@
         throw new Error(`Trimmed size mismatch: got ${trimmed.length}, expected ${trimmedSize}`);
       }
 
-      const restored = new Uint8Array(origSize);
+      let restored = new Uint8Array(origSize);
       restored.set(trimmed, 0);
       if (origSize > trimmedSize) {
         restored.fill((flags & FLAG_TRIM_FF) ? 0xFF : 0x00, trimmedSize, origSize);
+      }
+      if (sysId === 6) {
+        restored = restoreN64Endian(restored, flags);
       }
 
       const gotCrc = crc32(restored);
