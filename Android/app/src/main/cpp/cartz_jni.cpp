@@ -263,8 +263,8 @@ Java_com_cartz_studio_NativeCodec_unpackCartz(JNIEnv* env, jclass, jbyteArray jb
     uint16_t meta_len = read_u16(blob.data() + 24);
 
     size_t meta_end = HEADER_SIZE + meta_len;
-    if (meta_end > blob.size()) {
-        env->SetObjectArrayElement(res, 2, env->NewStringUTF("ERROR: Truncated metadata."));
+    if (meta_end > blob.size() || trimmed_size > orig_size) {
+        env->SetObjectArrayElement(res, 2, env->NewStringUTF("ERROR: Truncated or invalid metadata."));
         return res;
     }
 
