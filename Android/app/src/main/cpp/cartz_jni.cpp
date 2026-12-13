@@ -1,3 +1,4 @@
+#include <string>
 #include <jni.h>
 #include <cstdio>
 #include "cartz_core.h"
